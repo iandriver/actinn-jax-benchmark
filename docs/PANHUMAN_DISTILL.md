@@ -215,6 +215,29 @@ arms, 4 below the pivot) 3.7% of predictions move, 58 better against 33 worse, p
 lifting withheld-liver fidelity from 0.5145 to 0.5192. So the schedule matters for a
 hierarchy built from a small corpus, and not for this one.
 
+## Options for the next build
+
+`distill_train.py` has two options that `panhuman_distill_v1` did not use. Both are off by
+default.
+
+- `--one-step` trains one classifier over all labels, with no broad-group step to get wrong.
+  The broad group of each label is saved in `build_info.json` for look-up.
+- `--n-models N` trains N networks from different seeds and averages them. It needs an
+  actinn-jax release whose `train_reference` accepts `n_models`.
+
+Census-only builds were compared on four studies that no model had seen (heart, gut, immune,
+breast). Five averaged one-step models matched the authors' labels for 52.9% of cells, the
+present recipe 50.7% and the teacher 58.3%. Calls in the wrong broad family were 8.4%, 9.9%
+for the present recipe. The averaged model did better in three studies and 0.4 points worse
+in gut. Its probabilities run lower, so set `min_prob` again before using a cutoff. A single
+one-step model gained too little to separate from seed-to-seed variation.
+
+The two-step build now takes each label's broad group by majority vote. The first version
+took it from whichever cell came last. `distill_dump.py` fills a blank broad call with the
+cell's final label, so 131 of the 140 groups in `panhuman_distill_v1` hold a single label.
+Voting only over cells with a real broad call gave 0.4 points more matching calls in
+development, about the size of seed-to-seed noise, and wrong-family calls 1.0 point lower.
+
 ## Licensing and attribution
 
 Both halves are cleared for this use:
