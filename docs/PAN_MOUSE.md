@@ -113,6 +113,28 @@ The lesson generalizes past this script: a pull that is filtered, sampled and re
 should assert something about the *content* it returns, not just complete without raising.
 Cell counts matched the plan exactly through the entire failure.
 
+## Rebuild test, December 2026
+
+The same 27,026 reference cells, minus "cycling T cell", were rebuilt as five averaged
+one-step networks (`HIERARCHY=flat N_MODELS=5 DROP_CYCLING=1`, which needs an actinn-jax
+release with `n_models`). The recipe was chosen by withholding 12 other studies, where it
+matched 47.0% of cells against 43.8% for the recipe above. Scores on the 12,646 withheld
+cells:
+
+| | `broad_mouse_v1` | rebuild |
+|---|---:|---:|
+| ontology concordance | 0.639 | **0.668** |
+| exact label match | 0.389 | **0.431** |
+| concordance when about 71% of cells are kept | 0.716 (`p >= 0.5`) | **0.752** (`p >= 0.3`) |
+| size | 38.1 MB | **8.4 MB** |
+
+**The withheld test is easier than it looks.** The two withheld datasets are the Smart-seq
+halves of Tabula Muris Senis and the Allen cortex taxonomy. The 10x halves of the same two
+papers supply 4,968 of the reference cells and 128 of its 453 types. With those removed
+from training as well, concordance falls to 0.567 for the rebuild and 0.540 for the v1
+recipe, and exact matches to 0.175 and 0.172. Expect scores nearer these on a new lab's
+data. Withhold whole papers, rather than single datasets, in the next build.
+
 ## Limitations
 
 - **One organism pair, one held-out split.** Two withheld datasets is a real test, but a
