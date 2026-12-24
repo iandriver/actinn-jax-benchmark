@@ -49,6 +49,8 @@ from benchmark import metrics
 TEACHER_LABEL = "azimuth_fine"
 TEACHER_GROUP = "azimuth_broad"
 TEACHER_CL = "azimuth_fine_CL_ID"
+TEACHER_GROUP_CL = "azimuth_broad_CL_ID"
+TEACHER_FINAL = "final_level_labels"
 
 
 def load_corpus(dump):
@@ -61,7 +63,8 @@ def load_corpus(dump):
         a = sc.read_h5ad(f"{dump}/{f}")
         t = pd.read_parquet(f"{dump}/{name}_teacher.parquet")
         assert list(t.index) == list(a.obs_names), f"{name}: teacher/corpus misaligned"
-        for c in (TEACHER_LABEL, TEACHER_GROUP, TEACHER_CL):
+        for c in (TEACHER_LABEL, TEACHER_GROUP, TEACHER_CL, TEACHER_GROUP_CL,
+                  TEACHER_FINAL):
             a.obs[c] = t[c].astype(str).values
         parts.append(a)
         print(f"  {name}: {a.shape}, {a.obs[TEACHER_LABEL].nunique()} teacher labels")
@@ -92,6 +95,64 @@ def drop_singletons(a, min_cells):
     return a[keep].copy()
 
 
+def drop_cycling(a):
+    """Remove every teacher class named for the cell cycle ("Cycling T/NK cell", ...).
+
+    The cell-cycle program is shared by all dividing cells and outweighs the lineage genes,
+    so a cycling class draws in dividing cells of any lineage. The teacher makes the same
+    mistake, so relabelling is not an option. Score the cycle separately after annotation,
+    e.g. with ``scanpy.tl.score_genes_cell_cycle``.
+    """
+    cycling = a.obs[TEACHER_LABEL].astype(str).str.contains("cycling", case=False).to_numpy()
+    print(f"  dropped {int(cycling.sum())} cells in "
+          f"{a.obs[TEACHER_LABEL][cycling].nunique()} cycling classes")
+    return a[~cycling].copy()
+
+
+def broad_groups(obs, anc):
+    """``{fine label: broad group}``, by majority vote over the teacher's calls.
+
+    ``distill_dump.py`` fills a blank broad call with the cell's final label, so for those
+    cells the "group" is only the fine label repeated. Taking the group from whichever cell
+    came last let the filled values through, and 131 of the 140 groups in
+    ``panhuman_distill_v1`` hold a single label. Only cells with a real broad call vote
+    here. A label with none goes to the closest broad group above it in the Cell Ontology,
+    or stands alone if there is none.
+    """
+    obs = obs.astype({c: str for c in (TEACHER_LABEL, TEACHER_GROUP, TEACHER_CL,
+                                       TEACHER_GROUP_CL, TEACHER_FINAL)})
+    real = obs[obs[TEACHER_GROUP] != obs[TEACHER_FINAL]]
+
+    def majority(values):
+        return values.value_counts().index[0]
+
+    voted = real.groupby(TEACHER_LABEL)[TEACHER_GROUP].agg(majority).to_dict()
+    group_cl = real.groupby(TEACHER_GROUP)[TEACHER_GROUP_CL].agg(majority).to_dict()
+    label_cl = obs.groupby(TEACHER_LABEL)[TEACHER_CL].agg(majority).to_dict()
+    out = {}
+    for label, cl in label_cl.items():
+        if label in voted:
+            out[label] = voted[label]
+        elif label in group_cl:
+            out[label] = label
+        else:
+            above = [g for g, gcl in group_cl.items() if gcl in anc.get(cl, ())]
+            out[label] = max(above, key=lambda g: len(anc.get(group_cl[g], ())),
+                             default=label)
+    return out
+
+
+def train_student(train, n_hvg, anc, one_step, n_models):
+    """Train the student; returns it with the broad group of every label."""
+    groups = broad_groups(train.obs, anc)
+    hierarchy = {label: "all" for label in groups} if one_step else groups
+    kwargs = {"n_models": n_models} if n_models > 1 else {}
+    model = aj.build_hierarchical_reference(
+        hvg_subset(train, n_hvg), TEACHER_LABEL, hierarchy=hierarchy,
+        ontology_key=TEACHER_CL, print_cost=False, **kwargs)
+    return model, groups
+
+
 def stratified_test(labels, frac, seed=0):
     rng = np.random.default_rng(seed)
     test = np.zeros(len(labels), dtype=bool)
@@ -112,13 +173,9 @@ def concordance(true_cl, pred_cl, anc):
     return ok / n if n else float("nan")
 
 
-def train_and_score(train, test, n_hvg, anc, arm, cl_of):
-    hierarchy = dict(zip(train.obs[TEACHER_LABEL].astype(str),
-                         train.obs[TEACHER_GROUP].astype(str)))
+def train_and_score(train, test, n_hvg, anc, arm, cl_of, one_step=False, n_models=1):
     t0 = time.time()
-    model = aj.build_hierarchical_reference(
-        hvg_subset(train, n_hvg), TEACHER_LABEL, hierarchy=hierarchy,
-        ontology_key=TEACHER_CL, print_cost=False)
+    model, _ = train_student(train, n_hvg, anc, one_step, n_models)
     fit_s = time.time() - t0
 
     t0 = time.time()
@@ -158,11 +215,20 @@ def main():
     ap.add_argument("--obo", default="/tmp/cl-basic.obo")
     ap.add_argument("--out", default="/tmp/panhuman_distill_v1",
                     help="where to save the model trained on everything")
+    ap.add_argument("--keep-cycling", action="store_true",
+                    help="keep the teacher's cycling classes (how v1 was built)")
+    ap.add_argument("--one-step", action="store_true",
+                    help="one classifier over all labels, with no broad-group step")
+    ap.add_argument("--n-models", type=int, default=1,
+                    help="average this many networks (needs actinn-jax with n_models)")
     ap.add_argument("--csv", default="docs/results_panhuman_distill.csv")
     a = ap.parse_args()
 
     anc = metrics.load_cl_ancestors(a.obo)
-    corpus = drop_singletons(load_corpus(a.dump), a.min_cells)
+    corpus = load_corpus(a.dump)
+    if not a.keep_cycling:
+        corpus = drop_cycling(corpus)
+    corpus = drop_singletons(corpus, a.min_cells)
     cl_of = dict(zip(corpus.obs[TEACHER_LABEL].astype(str),
                      corpus.obs[TEACHER_CL].astype(str)))
     rows = []
@@ -171,7 +237,7 @@ def main():
     test = stratified_test(corpus.obs[TEACHER_LABEL].astype(str).to_numpy(), a.test_frac)
     print(f"\n[in-corpus] train {int((~test).sum())} / test {int(test.sum())}")
     model, row = train_and_score(corpus[~test].copy(), corpus[test].copy(),
-                                 a.n_hvg, anc, "in_corpus", cl_of)
+                                 a.n_hvg, anc, "in_corpus", cl_of, a.one_step, a.n_models)
     rows.append(row)
     print(json.dumps(row, indent=2))
 
@@ -180,19 +246,16 @@ def main():
         ho = (corpus.obs["corpus"] == a.holdout).to_numpy()
         print(f"\n[held-out {a.holdout}] train {int((~ho).sum())} / test {int(ho.sum())}")
         _, row = train_and_score(corpus[~ho].copy(), corpus[ho].copy(),
-                                 a.n_hvg, anc, f"heldout_{a.holdout}", cl_of)
+                                 a.n_hvg, anc, f"heldout_{a.holdout}", cl_of,
+                                 a.one_step, a.n_models)
         rows.append(row)
         print(json.dumps(row, indent=2))
 
     # ship: retrain on everything. The arms above exist to decide whether to trust this
     # model, not to be it -- shipping the 75% arm would throw away a quarter of the corpus.
     print("\n[ship] training on the full corpus")
-    hierarchy = dict(zip(corpus.obs[TEACHER_LABEL].astype(str),
-                         corpus.obs[TEACHER_GROUP].astype(str)))
     t0 = time.time()
-    model = aj.build_hierarchical_reference(
-        hvg_subset(corpus, a.n_hvg), TEACHER_LABEL, hierarchy=hierarchy,
-        ontology_key=TEACHER_CL, print_cost=False)
+    model, groups = train_student(corpus, a.n_hvg, anc, a.one_step, a.n_models)
     print(f"  {len(model.classes)} classes / "
           f"{len(set(model.type_to_group.values()))} groups in {time.time()-t0:.0f}s")
     model.save(a.out)
@@ -219,6 +282,10 @@ def main():
                    },
                    "teacher_label": TEACHER_LABEL, "teacher_hierarchy": TEACHER_GROUP,
                    "n_cells": int(corpus.n_obs), "n_classes": len(model.classes),
+                   "cycling_classes": bool(a.keep_cycling),
+                   "one_step": a.one_step, "n_models": a.n_models,
+                   # a one-step model has no broad call, so keep the lookup beside it
+                   "broad_group": groups,
                    "n_hvg": a.n_hvg, "arms": rows}, fh, indent=2)
 
     df = pd.DataFrame(rows)
