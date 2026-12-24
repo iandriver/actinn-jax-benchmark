@@ -92,6 +92,20 @@ def drop_singletons(a, min_cells):
     return a[keep].copy()
 
 
+def drop_cycling(a):
+    """Remove every teacher class named for the cell cycle ("Cycling T/NK cell", ...).
+
+    The cell-cycle program is shared by all dividing cells and outweighs the lineage genes,
+    so a cycling class draws in dividing cells of any lineage. The teacher makes the same
+    mistake, so relabelling is not an option. Score the cycle separately after annotation,
+    e.g. with ``scanpy.tl.score_genes_cell_cycle``.
+    """
+    cycling = a.obs[TEACHER_LABEL].astype(str).str.contains("cycling", case=False).to_numpy()
+    print(f"  dropped {int(cycling.sum())} cells in "
+          f"{a.obs[TEACHER_LABEL][cycling].nunique()} cycling classes")
+    return a[~cycling].copy()
+
+
 def stratified_test(labels, frac, seed=0):
     rng = np.random.default_rng(seed)
     test = np.zeros(len(labels), dtype=bool)
@@ -158,11 +172,16 @@ def main():
     ap.add_argument("--obo", default="/tmp/cl-basic.obo")
     ap.add_argument("--out", default="/tmp/panhuman_distill_v1",
                     help="where to save the model trained on everything")
+    ap.add_argument("--keep-cycling", action="store_true",
+                    help="keep the teacher's cycling classes (how v1 was built)")
     ap.add_argument("--csv", default="docs/results_panhuman_distill.csv")
     a = ap.parse_args()
 
     anc = metrics.load_cl_ancestors(a.obo)
-    corpus = drop_singletons(load_corpus(a.dump), a.min_cells)
+    corpus = load_corpus(a.dump)
+    if not a.keep_cycling:
+        corpus = drop_cycling(corpus)
+    corpus = drop_singletons(corpus, a.min_cells)
     cl_of = dict(zip(corpus.obs[TEACHER_LABEL].astype(str),
                      corpus.obs[TEACHER_CL].astype(str)))
     rows = []
@@ -219,6 +238,7 @@ def main():
                    },
                    "teacher_label": TEACHER_LABEL, "teacher_hierarchy": TEACHER_GROUP,
                    "n_cells": int(corpus.n_obs), "n_classes": len(model.classes),
+                   "cycling_classes": bool(a.keep_cycling),
                    "n_hvg": a.n_hvg, "arms": rows}, fh, indent=2)
 
     df = pd.DataFrame(rows)
